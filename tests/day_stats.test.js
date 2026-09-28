@@ -1,6 +1,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { summariseDay, formatDayLine } from '../src/core/day-stats.js';
+import { summariseDay, formatDayLine, COVERAGE_FLOOR_PCT } from '../src/core/day-stats.js';
+
+/** A full day of 5-minute ticks, so coverage clears the floor. */
+const fullDay = (make) => Array.from({ length: 288 }, (_, i) => ({
+  at: new Date(Date.UTC(2026, 8, 10, 0, i * 5)).toISOString(),
+  ...make(i),
+}));
 
 /** One tick, shaped like the monitor's JSONL records. */
 const tick = ({ k = 50, bullBlocked = [], bearBlocked = [], bullCross = 'unmet', bearCross = 'unmet', bullStruct = 'unmet', bearStruct = 'unmet', dist = 1.0 } = {}) => ({
@@ -12,16 +18,14 @@ const tick = ({ k = 50, bullBlocked = [], bearBlocked = [], bullCross = 'unmet',
 
 describe('summariseDay', () => {
   test('counts the day that prompted this: filters open, no crossing', () => {
-    // 2026-09-10: bearish filters open on 53 of 54 ticks, stochastic peaked at
-    // 68.5, price fell 69 pips in that direction, zero signals.
-    const recs = [
-      ...Array.from({ length: 53 }, (_, i) => tick({ k: 5 + i % 60, bearBlocked: [] })),
-      tick({ k: 40, bearBlocked: ['participation'] }),
-    ];
+    // 2026-09-10: bearish filters open on nearly every tick, price fell 69 pips
+    // in that direction, zero signals -- on a day observed well enough to say so.
+    const recs = fullDay(i => tick({ k: 5 + i % 60, bearBlocked: i === 0 ? ['participation'] : [] }));
     const s = summariseDay(recs);
-    assert.equal(s.ticks, 54);
-    assert.equal(s.sides.bearish.filters_open, 53);
-    assert.equal(s.sides.bearish.filters_open_pct, 98);
+    assert.equal(s.ticks, 288);
+    assert.equal(s.coverage.pct, 100);
+    assert.equal(s.coverage.sufficient, true);
+    assert.equal(s.sides.bearish.filters_open, 287);
     assert.equal(s.sides.bearish.crossings, 0);
     assert.equal(s.sides.bearish.signals, 0);
     assert.equal(s.sides.bearish.open_but_never_triggered, true);
@@ -47,8 +51,60 @@ describe('summariseDay', () => {
   });
 
   test('open_but_never_triggered is false once a crossing happened', () => {
-    const s = summariseDay([tick({ bearBlocked: [], bearCross: 'met' })]);
+    const s = summariseDay(fullDay(() => tick({ bearBlocked: [], bearCross: 'met' })));
     assert.equal(s.sides.bearish.open_but_never_triggered, false);
+  });
+});
+
+describe('coverage', () => {
+  test('a barely-observed day never counts as a finding', () => {
+    // 2026-09-24: sixteen ticks, 6% of the day. The bearish side was open on
+    // most of them and nothing crossed -- which says nothing about the market
+    // and everything about the machine being off.
+    const recs = Array.from({ length: 16 }, (_, i) => ({
+      at: new Date(Date.UTC(2026, 8, 24, 13, i * 5)).toISOString(),
+      ...tick({ k: 30, bearBlocked: [] }),
+    }));
+    const s = summariseDay(recs);
+    assert.equal(s.coverage.pct, 6);
+    assert.equal(s.coverage.sufficient, false);
+    assert.equal(s.sides.bearish.filters_open, 16, 'the count is still reported');
+    assert.equal(s.sides.bearish.open_but_never_triggered, false, 'but it is not a finding');
+  });
+
+  test('reports the window observed, not just the density', () => {
+    // An afternoon at full density and a whole day half-observed can share a
+    // tick count; the span tells them apart.
+    const recs = Array.from({ length: 24 }, (_, i) => ({
+      at: new Date(Date.UTC(2026, 8, 24, 14, i * 5)).toISOString(),
+      ...tick(),
+    }));
+    const s = summariseDay(recs);
+    assert.equal(s.coverage.first, '14:00');
+    assert.equal(s.coverage.last, '15:55');
+    assert.equal(s.coverage.span_minutes, 115);
+  });
+
+  test('the floor is the published constant, not a magic number', () => {
+    const atFloor = Math.ceil(288 * COVERAGE_FLOOR_PCT / 100);
+    const recs = Array.from({ length: atFloor }, (_, i) => ({
+      at: new Date(Date.UTC(2026, 8, 24, 0, i * 5)).toISOString(),
+      ...tick(),
+    }));
+    assert.equal(summariseDay(recs).coverage.sufficient, true);
+  });
+
+  test('an empty day reports zero coverage without throwing', () => {
+    const s = summariseDay([]);
+    assert.equal(s.coverage.pct, 0);
+    assert.equal(s.coverage.sufficient, false);
+    assert.equal(s.coverage.first, null);
+  });
+
+  test('records without timestamps still yield a tick-based coverage', () => {
+    const s = summariseDay(Array.from({ length: 144 }, () => tick()));
+    assert.equal(s.coverage.pct, 50);
+    assert.equal(s.coverage.first, null, 'no window without timestamps');
   });
 
   test('a missing blockedBy counts as blocked, never as open', () => {

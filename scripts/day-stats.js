@@ -18,7 +18,7 @@
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { summariseDay, formatDayLine } from '../src/core/day-stats.js';
+import { summariseDay, formatDayLine, COVERAGE_FLOOR_PCT } from '../src/core/day-stats.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIR = join(ROOT, 'snapshots');
@@ -71,21 +71,37 @@ if (args.includes('--json')) {
   process.exit(0);
 }
 
-console.log('\n  date         releves  stochastique   seuils  ecart median  filtres/croisements/signaux par cote');
-console.log('  ' + '-'.repeat(110));
+console.log('\n  date        couv releves  fenetre   stochastique   seuils  ecart median  filtres/croisements/signaux');
+console.log('  ' + '-'.repeat(124));
 for (const { date, stats } of rows) console.log('  ' + formatDayLine(date, stats));
 
-// The point of the table, stated rather than left to the reader.
+// The point of the table, stated rather than left to the reader -- including
+// the part that limits it.
+const solid = rows.filter(r => r.stats.coverage.sufficient);
+const thin = rows.filter(r => !r.stats.coverage.sufficient);
 const openNoTrigger = rows.filter(r =>
   r.stats.sides.bullish.open_but_never_triggered || r.stats.sides.bearish.open_but_never_triggered);
-const noOverbought = rows.filter(r => !r.stats.stoch.reached_overbought);
+const noOverbought = solid.filter(r => !r.stats.stoch.reached_overbought);
 const totalSignals = rows.reduce((n, r) =>
   n + r.stats.sides.bullish.signals + r.stats.sides.bearish.signals, 0);
+const medianCov = (() => {
+  const v = rows.map(r => r.stats.coverage.pct).sort((a, b) => a - b);
+  if (!v.length) return 0;
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : Math.round((v[m - 1] + v[m]) / 2);
+})();
 
 console.log('');
-console.log(`  ${rows.length} jour(s), ${totalSignals} signal(aux) au total.`);
-console.log(`  ${openNoTrigger.length} jour(s) avec un cote autorise mais aucun croisement.`);
-console.log(`  ${noOverbought.length} jour(s) ou le stochastique n'a jamais atteint 80 (aucune vente possible).`);
+console.log(`  ${rows.length} jour(s), ${totalSignals} signal(aux) au total, couverture mediane ${medianCov}%.`);
+console.log(`  ${solid.length} jour(s) au-dessus de ${COVERAGE_FLOOR_PCT}% de couverture, ${thin.length} en dessous (marques d'un !).`);
+console.log(`  ${openNoTrigger.length} jour(s) suffisamment observes avec un cote autorise et aucun croisement.`);
+console.log(`  ${noOverbought.length} jour(s) suffisamment observes ou le stochastique n'a jamais atteint 80.`);
+if (thin.length) {
+  console.log('');
+  console.log(`  /!\\ ${thin.length} jour(s) sous le seuil de couverture. Sur ces jours, l'absence de signal`);
+  console.log("      ne dit rien de la strategie : elle dit que personne ne regardait. Les compteurs");
+  console.log('      ci-dessus ne sont pas une mesure de performance.');
+}
 console.log('');
-console.log('  OB/OS = le stochastique a touche le surachat / la survente dans la journee.');
+console.log('  couv = part de la journee observee. OB/OS = surachat / survente touches.');
 console.log('  Par cote : % de releves aux filtres ouverts, nombre de croisements, nombre de signaux.\n');
