@@ -91,6 +91,25 @@ const staleStreak = new Map();
  * on a slow reconnect, short enough to lose only half an hour of a session.
  */
 const STALE_RESTART_TICKS = 6;
+
+/**
+ * Per-symbol count of consecutive ticks that threw before producing a reading.
+ *
+ * The stale guard above only works once bars arrive. When the chart API itself
+ * is gone -- TradingView running, CDP answering, window.TradingViewApi
+ * undefined -- readSymbol throws, the catch logs a line, and the loop carries
+ * on. Nothing else notices: no bars means no staleness, no reading means no
+ * gap, and the supervisor's watchdog watches the log's mtime, which those very
+ * error lines keep fresh.
+ *
+ * From 2026-10-05 to 2026-10-09 that produced 309 consecutive errors and zero
+ * readings across five trading days. No event, no Telegram message, nothing in
+ * the JSONL -- and the process looked healthy throughout. The same restart that
+ * fixes a frozen feed fixes this; it simply was not wired to it.
+ */
+const errorStreak = new Map();
+const ERROR_RESTART_TICKS = 6;
+
 /** Set when the feed looks dead enough to warrant restarting TradingView. */
 let restartRequested = false;
 /**
@@ -515,6 +534,23 @@ async function tick(watchlist, timeframe) {
     try {
       const { cur, bars, ctx } = await readSymbol(symbol, timeframe);
 
+      // The read worked, so the chart is answering. Close any error outage here
+      // rather than at the end of the tick: what the streak measures is whether
+      // the chart can be read, and anything failing further down is a different
+      // fault that should not keep the counter climbing towards a restart.
+      const hadErrors = errorStreak.get(symbol) ?? 0;
+      if (hadErrors > 0) {
+        errorStreak.set(symbol, 0);
+        console.log(`${stamp()}  ${symbol.padEnd(7)} lecture retablie apres ${hadErrors} erreur(s).`);
+        logLine(`gaps-${today()}.log`, {
+          at: new Date().toISOString(), symbol, kind: 'read_recovered', error_ticks: hadErrors,
+        });
+        if (telegramConfigured()) {
+          sendTelegram(`Surveillance retablie\n\n${symbol} : la lecture refonctionne apres ${hadErrors} erreur(s).`)
+            .then(() => {});
+        }
+      }
+
       // Modern standby freezes this process without killing it, so the
       // supervisor sees nothing to restart and the log simply resumes hours
       // later as though the market had been quiet. Detect the hole: report it,
@@ -639,7 +675,33 @@ async function tick(watchlist, timeframe) {
 
       if (verdicts.signal) announce(symbol, cur, verdicts.signal, bars.at(-1)?.time ?? null);
     } catch (err) {
+      const streak = (errorStreak.get(symbol) ?? 0) + 1;
+      errorStreak.set(symbol, streak);
       console.log(`${stamp()}  ${symbol.padEnd(7)} erreur : ${err.message}`);
+
+      // Announce once per outage, like the frozen feed and the missing SMC.
+      // Five days of this went by unreported because a caught error was only
+      // ever a console line.
+      if (streak === 1) {
+        logLine(`gaps-${today()}.log`, {
+          at: new Date().toISOString(), symbol, kind: 'read_error', error: err.message,
+        });
+        if (telegramConfigured()) {
+          sendTelegram(`/!\\ Surveillance en erreur\n\n${symbol} : la lecture echoue — ${err.message}`)
+            .then(r => { if (!r.ok) console.log(`${stamp()}  /!\\ Telegram non delivre : ${r.reason}`); });
+        }
+      }
+
+      // A chart that has not answered in half an hour is not coming back on its
+      // own. Ask for the same fresh TradingView a frozen feed gets.
+      if (streak >= ERROR_RESTART_TICKS && !restartRequested) {
+        restartRequested = true;
+        console.log(`${stamp()}  ${symbol.padEnd(7)} /!\\ ${streak} erreurs d'affilee — demande de relance de TradingView.`);
+        logLine(`gaps-${today()}.log`, {
+          at: new Date().toISOString(), symbol, kind: 'restart_requested',
+          error_ticks: streak, error: err.message,
+        });
+      }
     }
   }
 }
