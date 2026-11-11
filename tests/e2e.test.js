@@ -40,6 +40,28 @@ async function evaluate(expr) {
   return result.value;
 }
 
+/**
+ * Poll until `check` returns something truthy, then return it; on timeout,
+ * return whatever was last seen so the caller's own assertion reports it.
+ *
+ * Every chart-changing assertion here was `set X`, `sleep(n)`, `assert` -- and
+ * n is a guess about how long TradingView takes. On 2026-09-08 the guess was
+ * wrong: chart_set_symbol failed with "changed to AAPL, got: FX:GBPUSD" against
+ * an API that worked perfectly, because 2500 ms happened not to be enough that
+ * morning. The same guess, made in the monitor and the snapshot script, is what
+ * src/core/chart-guard.js exists to remove.
+ */
+async function waitUntil(check, { timeoutMs = 12000, pollMs = 200 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let value;
+    try { value = await check(); } catch { value = undefined; }
+    if (value) return value;
+    if (Date.now() >= deadline) return value;
+    await sleep(pollMs);
+  }
+}
+
 async function apiExists(path) {
   try {
     return await evaluate(`(function() { try { return ${path} != null; } catch(e) { return false; } })()`);
@@ -58,6 +80,40 @@ function wv(path) {
 
 /** Sleep for ms */
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+/**
+ * Whether bar replay can actually run at the chart's current resolution.
+ *
+ * Intraday replay is a paid TradingView feature, and the replay API does not
+ * say so: on a free plan isReplayAvailable() and isReadyToPlay() both return
+ * true, replayResolutions() lists every intraday interval, and the block only
+ * appears as an upgrade dialog once replay is started. Reading the account is
+ * the only way to tell beforehand, so the suite can skip a limitation of the
+ * plan instead of reporting it as a defect.
+ *
+ * Returns true when the plan is unknown: better to fail loudly than to skip
+ * everything silently if these internals change.
+ */
+async function replayAllowedHere() {
+  const resolution = String(await evaluate(`window.TradingViewApi.activeChart().resolution()`));
+  const isIntraday = /^\d+[TS]?$/i.test(resolution); // "1", "15", "240", "1T", "1S"
+  if (!isIntraday) return { allowed: true };         // daily and above are free
+
+  const paid = await evaluate(`
+    (function() {
+      var u = window.user || (window.TradingView && window.TradingView.user);
+      if (!u) return null;
+      if (u.pro_plan || u.is_pro === true || u.is_lite_plan === true) return true;
+      if (u.had_pro === false) return false;
+      return null;
+    })()
+  `);
+
+  if (paid === false) {
+    return { allowed: false, reason: `intraday replay (${resolution}) requires a paid TradingView plan` };
+  }
+  return { allowed: true };
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -140,14 +196,15 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     });
 
     it('tv_launch — auto-detect binary (verify path resolution only)', async () => {
-      // tv_launch is destructive (kills TradingView), so we only test path detection
+      // tv_launch is destructive (kills TradingView), so we exercise only the
+      // detection half. Call the real resolver rather than re-listing paths here,
+      // so the test cannot drift from the platforms launch() actually supports.
       const { existsSync } = await import('fs');
-      const paths = [
-        '/Applications/TradingView.app/Contents/MacOS/TradingView',
-        `${process.env.HOME}/Applications/TradingView.app/Contents/MacOS/TradingView`,
-      ];
-      const found = paths.some(p => existsSync(p));
-      assert.ok(found, 'TradingView binary found on disk');
+      const { resolveTradingViewPath } = await import('../src/core/health.js');
+
+      const { tvPath, candidates } = resolveTradingViewPath();
+      assert.ok(tvPath, `TradingView binary not found on ${process.platform}. Searched: ${candidates.join(', ')}`);
+      assert.ok(existsSync(tvPath), `Resolved path does not exist: ${tvPath}`);
     });
   });
 
@@ -165,12 +222,15 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     });
 
     after(async () => {
+      // This block leaves the chart on AAPL, daily, line. Restoring it matters
+      // beyond tidiness: the monitor reads whatever is on screen, so a restore
+      // that silently did not finish hands it another instrument's bars.
       await evaluate(`${CHART_API}.setSymbol('${originalSymbol}')`);
-      await sleep(2000);
+      await waitUntil(async () => (await evaluate(`${CHART_API}.symbol()`)) === originalSymbol);
       await evaluate(`${CHART_API}.setResolution('${originalTF}')`);
-      await sleep(1000);
+      await waitUntil(async () => (await evaluate(`${CHART_API}.resolution()`)) === originalTF);
       await evaluate(`${CHART_API}.setChartType(${originalType})`);
-      await sleep(500);
+      await waitUntil(async () => (await evaluate(`${CHART_API}.chartType()`)) === originalType);
     });
 
     it('chart_get_state — symbol, timeframe, studies', async () => {
@@ -196,30 +256,38 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
 
     it('chart_set_symbol — change ticker', async () => {
       await evaluate(`${CHART_API}.setSymbol('AAPL', {})`);
-      await sleep(2500);
-      const sym = await evaluate(`${CHART_API}.symbol()`);
+      const sym = await waitUntil(async () => {
+        const s = await evaluate(`${CHART_API}.symbol()`);
+        return s && s.includes('AAPL') ? s : null;
+      }) ?? await evaluate(`${CHART_API}.symbol()`);
       assert.ok(sym.includes('AAPL'), `Symbol changed to AAPL, got: ${sym}`);
     });
 
     it('chart_set_timeframe — change resolution', async () => {
       await evaluate(`${CHART_API}.setResolution('D', {})`);
-      await sleep(1500);
-      const tf = await evaluate(`${CHART_API}.resolution()`);
+      const tf = await waitUntil(async () => {
+        const t = await evaluate(`${CHART_API}.resolution()`);
+        return t === '1D' ? t : null;
+      }) ?? await evaluate(`${CHART_API}.resolution()`);
       assert.equal(tf, '1D');
     });
 
     it('chart_set_type — change chart style', async () => {
       await evaluate(`${CHART_API}.setChartType(2)`); // Line
-      await sleep(500);
-      const ct = await evaluate(`${CHART_API}.chartType()`);
+      const ct = await waitUntil(async () => {
+        const c = await evaluate(`${CHART_API}.chartType()`);
+        return c === 2 ? c : null;
+      }) ?? await evaluate(`${CHART_API}.chartType()`);
       assert.equal(ct, 2, 'Chart type set to Line (2)');
     });
 
     it('chart_manage_indicator (add) — add Volume', async () => {
       const before = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
       await evaluate(`${CHART_API}.createStudy('Volume', false, false, [])`);
-      await sleep(1500);
-      const after = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+      const after = await waitUntil(async () => {
+        const ids = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+        return ids.some(id => !before.includes(id)) ? ids : null;
+      }) ?? await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
       const newIds = after.filter(id => !before.includes(id));
       assert.ok(newIds.length > 0, 'Volume study added');
       // Clean up: remove it
@@ -231,16 +299,20 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     it('chart_manage_indicator (remove) — add then remove', async () => {
       const before = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
       await evaluate(`${CHART_API}.createStudy('Volume', false, false, [])`);
-      await sleep(1500);
-      const after = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+      const after = await waitUntil(async () => {
+        const ids = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+        return ids.some(id => !before.includes(id)) ? ids : null;
+      }) ?? await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
       const newIds = after.filter(id => !before.includes(id));
       assert.ok(newIds.length > 0, 'Study added');
 
       for (const id of newIds) {
         await evaluate(`${CHART_API}.removeEntity('${id}')`);
       }
-      await sleep(500);
-      const final = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+      const final = await waitUntil(async () => {
+        const ids = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
+        return newIds.every(id => !ids.includes(id)) ? ids : null;
+      }) ?? await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
       for (const id of newIds) {
         assert.ok(!final.includes(id), `Study ${id} removed`);
       }
@@ -667,7 +739,20 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
     after(async () => {
       // Restore editor state
       if (!editorWasOpen) {
-        await evaluate(`try { ${BOTTOM_BAR}.hideWidget('pine-editor'); } catch(e) {}`);
+        // hideWidget is gone on TradingView 3.4, so this restore silently did
+        // nothing and left the editor open for every later test.
+        await evaluate(`
+          (function() {
+            try {
+              var b = ${BOTTOM_BAR};
+              var active = null;
+              try { active = typeof b.activeWidgetName === 'function' ? b.activeWidgetName() : null; } catch (e) {}
+              if (typeof b.hideWidget === 'function') b.hideWidget('pine-editor');
+              else if (typeof b.toggleWidget === 'function' && active === 'pine-editor') b.toggleWidget('pine-editor');
+              else if (typeof b.close === 'function') b.close();
+            } catch (e) {}
+          })()
+        `);
         await sleep(300);
       }
     });
@@ -939,18 +1024,31 @@ val = array.get(a, 5)`;
       `);
       if (!quote) return;
 
+      // createShape returns a Promise and the shape is absent from
+      // getAllShapes() until it settles. evaluate() does await promises -- but
+      // the old version returned { entity_id: id } from the IIFE, a plain
+      // object merely holding the Promise, so there was nothing for
+      // awaitPromise to wait on. The id serialised to {}, which is truthy, so
+      // this asserted success while nothing had been drawn; draw_list below
+      // then failed unless an unrelated shape happened to be on the chart.
+      // Returning the promise chain itself is what makes awaitPromise apply.
       const result = await evaluate(`
         (function() {
           var api = ${CHART_API};
-          var id = api.createShape(
+          var before = api.getAllShapes().map(function(s) { return s.id; });
+          return Promise.resolve(api.createShape(
             { time: ${quote.time}, price: ${quote.price} },
             { shape: 'horizontal_line', overrides: {} }
-          );
-          return { entity_id: id };
+          )).then(function() {
+            var after = api.getAllShapes().map(function(s) { return s.id; });
+            var created = after.filter(function(id) { return before.indexOf(id) === -1; });
+            return { entity_id: created[0] || null };
+          });
         })()
       `);
       assert.ok(result, 'Shape created');
       assert.ok(result.entity_id, 'Has entity_id');
+      assert.equal(typeof result.entity_id, 'string', 'entity_id is an id, not a Promise');
     });
 
     it('draw_list — list drawings', async () => {
@@ -962,6 +1060,10 @@ val = array.get(a, 5)`;
       `);
       assert.ok(Array.isArray(shapes), 'Shapes is array');
       assert.ok(shapes.length > 0, 'Has at least one shape');
+      assert.ok(
+        shapes.some(s => s.name === 'horizontal_line'),
+        'the line drawn by the previous test is listed'
+      );
     });
 
     it('draw_get_properties — read shape details', async () => {
@@ -1033,16 +1135,35 @@ val = array.get(a, 5)`;
       const bwb = await apiExists(BOTTOM_BAR);
       assert.ok(bwb, 'bottomWidgetBar exists');
 
-      // Open
+      // TradingView 3.4 dropped hideWidget. core/ui.js falls back through the
+      // APIs a build might expose, so assert at least one is present: when none
+      // is, closing silently does nothing while still reporting success.
+      const closer = await evaluate(`
+        (function() {
+          var b = ${BOTTOM_BAR};
+          if (typeof b.hideWidget === 'function') return 'hideWidget';
+          if (typeof b.toggleWidget === 'function') return 'toggleWidget';
+          if (typeof b.close === 'function') return 'close';
+          return null;
+        })()
+      `);
+      assert.ok(closer, 'bottomWidgetBar exposes some way to close the panel');
+
       await evaluate(`${BOTTOM_BAR}.showWidget('pine-editor')`);
-      await sleep(500);
-      const isOpen = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+      await sleep(800);
 
-      // Close
-      await evaluate(`${BOTTOM_BAR}.hideWidget('pine-editor')`);
-      await sleep(300);
-
-      assert.ok(typeof isOpen === 'boolean', 'Panel toggle works');
+      // Mirror the production fallback chain in core/ui.js.
+      await evaluate(`
+        (function() {
+          var b = ${BOTTOM_BAR};
+          var active = null;
+          try { active = typeof b.activeWidgetName === 'function' ? b.activeWidgetName() : null; } catch (e) {}
+          if (typeof b.hideWidget === 'function') b.hideWidget('pine-editor');
+          else if (typeof b.toggleWidget === 'function' && active === 'pine-editor') b.toggleWidget('pine-editor');
+          else if (typeof b.close === 'function') b.close();
+        })()
+      `);
+      await sleep(400);
     });
 
     it('ui_fullscreen — find fullscreen button', async () => {
@@ -1165,9 +1286,14 @@ val = array.get(a, 5)`;
       } catch {}
     });
 
-    it('replay_start — enter replay mode', async () => {
+    it('replay_start — enter replay mode', async (t) => {
       const available = await evaluate(wv(`${REPLAY_API}.isReplayAvailable()`));
-      if (!available) return; // Skip if replay not available for current symbol
+      if (!available) return t.skip('replay not available for this symbol');
+
+      // Check the plan before touching the toolbar: starting replay on a free
+      // plan pops TradingView's upgrade dialog over the user's chart.
+      const permitted = await replayAllowedHere();
+      if (!permitted.allowed) return t.skip(permitted.reason);
 
       await evaluate(`${REPLAY_API}.showReplayToolbar()`);
       await sleep(500);
